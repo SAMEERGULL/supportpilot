@@ -6,7 +6,10 @@ so the whole pipeline stays runnable and testable offline.
 """
 from __future__ import annotations
 
+import json
 import os
+import time
+from collections.abc import Iterator
 
 import httpx
 
@@ -29,6 +32,52 @@ def _build_user_prompt(question: str, sources: list[dict]) -> str:
         f"[{i}] ({s['title']})\n{s['text']}" for i, s in enumerate(sources, start=1)
     )
     return f"Sources:\n{numbered}\n\nCustomer question: {question}"
+
+
+STREAM_DELAY = float(os.getenv("STREAM_DELAY", "0.02"))  # pacing for non-LLM replies
+
+
+def _paced_words(text: str) -> Iterator[str]:
+    """Emit a canned/extractive answer word by word so the UI streams uniformly."""
+    for word in text.split(" "):
+        yield word + " "
+        if STREAM_DELAY:
+            time.sleep(STREAM_DELAY)
+
+
+def _groq_stream(question: str, sources: list[dict], api_key: str) -> Iterator[str]:
+    body = {
+        "model": MODEL,
+        "temperature": 0,
+        "stream": True,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": _build_user_prompt(question, sources)},
+        ],
+    }
+    with httpx.stream(
+        "POST", GROQ_URL, headers={"Authorization": f"Bearer {api_key}"}, json=body, timeout=30
+    ) as resp:
+        resp.raise_for_status()
+        for line in resp.iter_lines():
+            if not line.startswith("data: "):
+                continue
+            payload = line[6:].strip()
+            if payload == "[DONE]":
+                break
+            delta = json.loads(payload)["choices"][0]["delta"].get("content")
+            if delta:
+                yield delta
+
+
+def stream_answer(question: str, sources: list[dict]) -> tuple[str, Iterator[str]]:
+    """Return (mode, iterator of text pieces). Same modes as answer_question()."""
+    if not sources:
+        return "no_answer", _paced_words(NO_ANSWER)
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        return "extractive", _paced_words(f"{sources[0]['text']} [1]")
+    return "llm", _groq_stream(question, sources, api_key)
 
 
 def answer_question(question: str, sources: list[dict]) -> dict:
